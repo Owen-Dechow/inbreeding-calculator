@@ -102,6 +102,35 @@ pip install inbreeding-calculator
     Inbreeding Coefficient: 0.25 (25.0%)
     ````
 
+6. Reuse one calculator for many pedigrees
+
+    Each calculator caches every animal it has seen, by id, and reuses those results for later pedigrees. To calculate many animals from the same herd or breed, load each pedigree into the same calculator:
+    ```python
+    calculator = InbreedingCalculator()
+
+    for pedigree in pedigrees:
+        calculator.pedigree = pedigree
+        print(pedigree["id"], calculator.get_coefficient())
+    ```
+    Animals already in the cache are not read again, so each pedigree only adds the animals that are new.
+
+    Because the cache is keyed by id, an id must always mean the same animal with the same parents for as long as the calculator is used. The parents recorded the first time an id is seen are kept. To calculate pedigrees whose ids may clash, or where an animal's parents have changed, create a new `InbreedingCalculator`.
+
+## How it works
+
+The coefficient is calculated with the recursive kinship (coancestry) method, which gives the same result as Wright's path method without listing every path:
+
+- F(x) = f(sire, dam), or 0 if either parent is unknown
+- f(a, a) = (1 + F(a)) / 2
+- f(a, b) = (f(sire of a, b) + f(dam of a, b)) / 2, where `a` is not an ancestor of `b`
+
+Each pair of animals is worked out once, so the time grows with the number of related animals rather than the number of paths. Pedigrees that are hundreds of generations deep take milliseconds.
+
+All arithmetic uses exact fractions, and the result is rounded to a `float` only once, at the end. `get_coefficient` returns `0` when the animal is not inbred.
+
+- If an animal appears more than once in a pedigree, a parent given in any of its appearances is used.
+- A pedigree in which an animal is its own ancestor raises `ValueError`.
+
 **If you use this code please give proper credit.**
 
 

@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "inbreeding_calculator"
-version = "1.0.1"
+version = "1.0.2"
 description = "Calculate the inbreeding coefficient of a pedigree in Python."
 readme = "README.md"
-requires-python = ">=3.0"
+requires-python = ">=3.7"
 license = "MIT"
 authors = [{ name = "Owen Dechow", email = "owen.dechow@gmail.com" }]
 urls = { Homepage = "https://github.com/Owen-Dechow/inbreeding-python" }
