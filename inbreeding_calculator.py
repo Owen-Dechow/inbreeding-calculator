@@ -2,12 +2,33 @@
 inbreeding_calculator.py
 
 Calculate the inbreeding coefficient of a pedigree in Python.
+
+The coefficient is computed with the recursive kinship (coancestry) method,
+which gives the same result as Wright's path method without enumerating
+paths:
+
+    F(x)    = f(sire(x), dam(x))          (0 if either parent is unknown)
+    f(a, a) = (1 + F(a)) / 2
+    f(a, b) = (f(sire(a), b) + f(dam(a), b)) / 2
+              where a is not an ancestor of b, and f(unknown, _) = 0
+
+All arithmetic is exact (fractions.Fraction); the result is rounded to a
+float once, at the end.
+
+Results are cached on the calculator by animal id and reused across
+pedigrees, so an id must always refer to the same animal with the same
+parents for the lifetime of a calculator.
 """
+
+from fractions import Fraction
+
+_HALF = Fraction(1, 2)
+
 
 class InbreedingCalculator:
     def __init__(
         self,
-        pedigree: dict[str, str] = {},
+        pedigree: dict = {},
         sire_key: str = "sire",
         dam_key: str = "dam",
         id_key: str = "id",
@@ -16,65 +37,133 @@ class InbreedingCalculator:
         self.sire_key = sire_key
         self.dam_key = dam_key
         self.id_key = id_key
-        self._catch = {}
+
+        # Cache shared by every pedigree loaded into this calculator.
+        self._parents = {}  # id -> [sire_id, dam_id]
+        self._order = {}  # id -> position; parents come before offspring
+        self._kinship_cache = {None: Fraction(0)}  # (id, id) -> kinship
 
     def get_coefficient(self) -> float:
         """Get the inbreeding coefficient of the loaded pedigree"""
-        return self._get_coefficient_of_pedigree(self.pedigree)
+        new_parents = self._collect_parents(self.pedigree)
+        self._extend_order(new_parents)
+        self._parents.update(new_parents)
 
-    def _get_coefficient_of_pedigree(self, pedigree) -> float:
-        if pedigree[self.id_key] in self._catch:
-            return self._catch[pedigree[self.id_key]]
+        sire, dam = self._parents[self.pedigree[self.id_key]]
+        coefficient = self._kinship(sire, dam)
+        return float(coefficient) if coefficient else 0
 
-        SK = self.sire_key
-        DK = self.dam_key
+    def _collect_parents(self, pedigree):
+        """Flatten the animals of the pedigree that are not cached yet into
+        {id: [sire_id, dam_id]}.
 
-        paternal = []
-        maternal = []
+        Animals already cached keep their cached parents and their ancestry
+        is not read again. An animal may appear several times in the nested
+        pedigree; a parent known in any of its appearances is used.
+        """
+        SK, DK, IK = self.sire_key, self.dam_key, self.id_key
+        cached = self._parents
+        parents = {}
+        seen_nodes = set()
+        stack = [pedigree]
 
-        if SK in pedigree and pedigree[SK]:
-            self._map_pedigree(pedigree[SK], [], paternal)
+        while stack:
+            node = stack.pop()
+            if id(node) in seen_nodes or node[IK] in cached:
+                continue
+            seen_nodes.add(id(node))
 
-        if DK in pedigree and pedigree[DK]:
-            self._map_pedigree(pedigree[DK], [], maternal)
+            sire = node[SK] if SK in node and node[SK] else None
+            dam = node[DK] if DK in node and node[DK] else None
+            known = parents.setdefault(node[IK], [None, None])
 
-        coefficient = self._calculate_from_maps(maternal, paternal)
-        self._catch[pedigree[self.id_key]] = coefficient
-        return coefficient
+            if sire is not None:
+                if known[0] is None:
+                    known[0] = sire[IK]
+                stack.append(sire)
+            if dam is not None:
+                if known[1] is None:
+                    known[1] = dam[IK]
+                stack.append(dam)
 
-    def _map_pedigree(self, pedigree, layers, result):
-        this_co = self._get_coefficient_of_pedigree(pedigree)
-        layers = [
-            (
-                pedigree[self.id_key],
-                this_co,
-            )
-        ] + layers
-        result.append(layers)
+        return parents
 
-        if self.sire_key in pedigree and pedigree[self.sire_key]:
-            self._map_pedigree(pedigree[self.sire_key], layers, result)
+    def _extend_order(self, parents):
+        """Number the new animals after the cached ones, so that parents
+        always come before their offspring."""
+        order = self._order
+        size_before = len(order)
+        try:
+            self._number_animals(parents, order)
+        except ValueError:
+            # Leave the cache as it was before this pedigree was loaded.
+            for animal in list(order)[size_before:]:
+                del order[animal]
+            raise
 
-        if self.dam_key in pedigree and pedigree[self.dam_key]:
-            self._map_pedigree(pedigree[self.dam_key], layers, result)
+    @staticmethod
+    def _number_animals(parents, order):
+        in_progress = set()
 
-    def _calculate_from_maps(self, maternal_maps, paternal_maps):
-        result = 0
+        for start in parents:
+            if start in order:
+                continue
+            stack = [(start, False)]
+            while stack:
+                animal, expanded = stack.pop()
+                if expanded:
+                    in_progress.discard(animal)
+                    order[animal] = len(order)
+                    continue
+                if animal in order:
+                    continue
+                if animal in in_progress:
+                    raise ValueError(
+                        f"Pedigree is cyclic: animal {animal!r} is its own ancestor"
+                    )
+                in_progress.add(animal)
+                stack.append((animal, True))
+                for parent in parents[animal]:
+                    if parent is not None and parent not in order:
+                        stack.append((parent, False))
 
-        for maternal_animal_map in maternal_maps:
-            isolated_maternal_animal = maternal_animal_map[0]
+    def _kinship(self, a, b):
+        """Exact coefficient of kinship between animals a and b."""
+        parents = self._parents
+        order = self._order
+        memo = self._kinship_cache
 
-            for paternal_animal_map in paternal_maps:
-                isolated_paternal_animal = paternal_animal_map[0]
+        def key(x, y):
+            if x is None or y is None:
+                return None
+            # The later animal in the order cannot be an ancestor of the other.
+            return (x, y) if order[x] >= order[y] else (y, x)
 
-                if isolated_maternal_animal[0] == isolated_paternal_animal[0]:
-                    joined = maternal_animal_map + paternal_animal_map
-                    loop_len = len(joined) - 1
-                    if len(set(joined)) == loop_len:
-                        inbreeding = 0.5**loop_len
-                        parental_inbreeding = (
-                            isolated_paternal_animal[1] + isolated_maternal_animal[1]
-                        ) / 2
-                        result += inbreeding * (1 + parental_inbreeding)
+        start = key(a, b)
+        stack = [start]
 
-        return result
+        while stack:
+            pair = stack[-1]
+            if pair in memo:
+                stack.pop()
+                continue
+
+            x, y = pair
+            sire, dam = parents[x]
+            if x == y:
+                deps = (key(sire, dam),)
+            else:
+                deps = (key(sire, y), key(dam, y))
+
+            missing = [dep for dep in deps if dep not in memo]
+            if missing:
+                stack.extend(missing)
+                continue
+
+            stack.pop()
+            if x == y:
+                memo[pair] = (1 + memo[deps[0]]) * _HALF
+            else:
+                memo[pair] = (memo[deps[0]] + memo[deps[1]]) * _HALF
+
+        return memo[start]
